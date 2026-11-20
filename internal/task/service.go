@@ -2,6 +2,7 @@ package task
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"sis/internal/analyzer"
 )
@@ -12,24 +13,25 @@ import (
 type Service struct {
 	store     Store
 	processor analyzer.Processor
-	nextID    int
+	nextID    atomic.Int64 // allocated with Add, so concurrent Create calls never see the same ID
 }
 
 // NewService wires a Service from its dependencies.
 func NewService(store Store, processor analyzer.Processor) *Service {
-	return &Service{store: store, processor: processor, nextID: 1}
+	return &Service{store: store, processor: processor}
 }
 
 // Create validates the input, assigns a unique ID and stores a new pending task.
+// Safe to call from multiple goroutines concurrently.
 func (s *Service) Create(input string) (Task, error) {
 	if err := s.processor.Validate(input); err != nil {
 		return Task{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
-	t := New(fmt.Sprintf("task-%d", s.nextID), input)
+	id := s.nextID.Add(1) // reserve the ID first: two concurrent Creates must never collide
+	t := New(fmt.Sprintf("task-%d", id), input)
 	if err := s.store.Add(t); err != nil {
 		return Task{}, err
 	}
-	s.nextID++ // consumed only after a successful Add
 	return t, nil
 }
 
