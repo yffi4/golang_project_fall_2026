@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -157,5 +158,16 @@ func TestResultCloneIsDeep(t *testing.T) {
 
 	if res.LevelCounts[LevelError] != 3 || res.TopErrors[0].Count != 2 {
 		t.Error("modifying the clone changed the original")
+	}
+}
+
+func TestProcessContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (LogAnalyzer{}).ProcessContext(ctx, "2026-10-13 12:00:01 INFO hi"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if _, err := (LogAnalyzer{}).ProcessContext(context.Background(), "2026-10-13 12:00:01 INFO hi"); err != nil {
+		t.Fatalf("live context: %v", err)
 	}
 }

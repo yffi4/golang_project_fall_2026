@@ -8,8 +8,11 @@
 package pool
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"time"
 
 	"sis/internal/task"
 )
@@ -29,6 +32,10 @@ var (
 	// ErrNotPending is returned by Submit for a task that is not in the
 	// Pending state (e.g. already completed or failed).
 	ErrNotPending = errors.New("pool: task is not pending")
+	// ErrShutdownTimeout is returned by ShutdownContext when its context
+	// expires before the workers finished. Running tasks are then canceled
+	// and queued ones are not guaranteed to complete.
+	ErrShutdownTimeout = errors.New("pool: shutdown deadline exceeded")
 )
 
 // Service is the subset of *task.Service the pool needs. It is an
@@ -37,7 +44,7 @@ var (
 // logic.
 type Service interface {
 	Get(id string) (task.Task, error)
-	Process(id string) (task.Task, error)
+	ProcessContext(ctx context.Context, id string) (task.Task, error)
 }
 
 var _ Service = (*task.Service)(nil)
@@ -54,6 +61,14 @@ type Pool struct {
 	svc   Service
 	queue chan string
 
+	// baseCtx is the parent of every task's context. It belongs to the pool,
+	// NOT to any HTTP request, so an accepted task is never canceled just
+	// because its client went away. It is canceled only when a shutdown
+	// deadline expires (abortAll).
+	baseCtx     context.Context
+	abortAll    context.CancelFunc
+	taskTimeout time.Duration // 0 = no per-task timeout
+
 	mu       sync.Mutex // guards stopped, inFlight and sends on queue (so a send can never race a close)
 	stopped  bool
 	inFlight map[string]struct{}
@@ -61,9 +76,18 @@ type Pool struct {
 	wg sync.WaitGroup
 }
 
+// Option configures a Pool.
+type Option func(*Pool)
+
+// WithTaskTimeout limits how long a single task may process; a task that
+// exceeds it is canceled and ends up Failed. d <= 0 means no limit.
+func WithTaskTimeout(d time.Duration) Option {
+	return func(p *Pool) { p.taskTimeout = d }
+}
+
 // New creates a pool backed by svc, starts `workers` worker goroutines and
 // returns immediately. workers and queueCapacity must be at least 1.
-func New(svc Service, workers, queueCapacity int) *Pool {
+func New(svc Service, workers, queueCapacity int, opts ...Option) *Pool {
 	if workers < 1 {
 		workers = 1
 	}
@@ -75,6 +99,10 @@ func New(svc Service, workers, queueCapacity int) *Pool {
 		svc:      svc,
 		queue:    make(chan string, queueCapacity),
 		inFlight: make(map[string]struct{}),
+	}
+	p.baseCtx, p.abortAll = context.WithCancel(context.Background())
+	for _, o := range opts {
+		o(p)
 	}
 
 	p.wg.Add(workers)
@@ -104,7 +132,13 @@ func (p *Pool) run(id string) {
 		delete(p.inFlight, id)
 		p.mu.Unlock()
 	}()
-	_, _ = p.svc.Process(id) // failures are recorded on the task itself (Failed state); nothing more to do here.
+	ctx := p.baseCtx
+	if p.taskTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.taskTimeout)
+		defer cancel() // releases the timer even when the task finishes early
+	}
+	_, _ = p.svc.ProcessContext(ctx, id) // failures are recorded on the task itself (Failed state); nothing more to do here.
 }
 
 // Submit enqueues an existing, Pending task for asynchronous processing and
@@ -113,6 +147,16 @@ func (p *Pool) run(id string) {
 // task, if that task is already queued or being processed, or if the queue
 // is currently full.
 func (p *Pool) Submit(id string) error {
+	return p.SubmitContext(context.Background(), id)
+}
+
+// SubmitContext is Submit, but gives up with ctx.Err() if ctx is already
+// done. ctx only governs the act of submitting: once the task is queued, ctx
+// has no influence on it (it runs under the pool's own context).
+func (p *Pool) SubmitContext(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -141,23 +185,43 @@ func (p *Pool) Submit(id string) error {
 }
 
 // Shutdown stops accepting new submissions, lets workers finish every task
-// already in the queue, and waits for all worker goroutines to exit. It is
-// idempotent: calling it more than once is a safe no-op.
+// already in the queue, and waits (without a limit) for all worker
+// goroutines to exit. It is idempotent.
+func (p *Pool) Shutdown() error {
+	return p.ShutdownContext(context.Background())
+}
+
+// ShutdownContext is Shutdown with a deadline. It stops accepting
+// submissions, then waits for the workers to drain the queue. If ctx ends
+// first, every running task is canceled (so it ends Failed, never
+// Completed) and ErrShutdownTimeout is returned without waiting further;
+// tasks still in the queue are then canceled as soon as a worker reaches
+// them. Calling it again is safe and waits again.
 //
 // Closing the queue and flipping `stopped` happen under the same lock that
 // Submit's queue send happens under, so a Submit in flight either completes
 // its send strictly before this close, or sees stopped and never sends -
 // there is no window in which a send can race a close.
-func (p *Pool) Shutdown() error {
+func (p *Pool) ShutdownContext(ctx context.Context) error {
 	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		return nil
+	if !p.stopped {
+		p.stopped = true
+		close(p.queue)
 	}
-	p.stopped = true
-	close(p.queue)
 	p.mu.Unlock()
 
-	p.wg.Wait()
-	return nil
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		p.abortAll() // release the context's resources
+		return nil
+	case <-ctx.Done():
+		p.abortAll()
+		return fmt.Errorf("%w: %w", ErrShutdownTimeout, ctx.Err())
+	}
 }

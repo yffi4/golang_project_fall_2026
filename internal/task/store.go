@@ -2,6 +2,7 @@ package task
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -14,6 +15,7 @@ type Store interface {
 	Add(t Task) error
 	Get(id string) (Task, error)
 	Update(t Task) error
+	Delete(id string) error
 	List() []Task
 }
 
@@ -80,4 +82,16 @@ func (s *MemoryStore) List() []Task {
 		out = append(out, s.tasks[id].Clone())
 	}
 	return out
+}
+
+// Delete removes the task with the given ID.
+func (s *MemoryStore) Delete(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.tasks[id]; !ok {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	delete(s.tasks, id)
+	s.order = slices.DeleteFunc(s.order, func(o string) bool { return o == id })
+	return nil
 }

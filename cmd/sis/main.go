@@ -1,16 +1,21 @@
-// Command sis is a small demo of the SIS project: it creates log-analysis
-// tasks and processes them, first synchronously (Checkpoint 1) and then
-// through the concurrent worker pool (Checkpoint 2).
+// Command sis runs the SIS log-analysis service: an HTTP API in front of a
+// bounded worker pool, with graceful shutdown on SIGINT/SIGTERM.
 package main
 
 import (
+	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
-	"strings"
-	"sync"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"sis/internal/analyzer"
+	"sis/internal/api"
 	"sis/internal/pool"
 	"sis/internal/task"
 )
@@ -23,103 +28,57 @@ func main() {
 }
 
 func run() error {
+	addr := flag.String("addr", ":8080", "HTTP listen address")
+	workers := flag.Int("workers", 4, "number of pool workers")
+	queue := flag.Int("queue", 16, "task queue capacity")
+	taskTimeout := flag.Duration("task-timeout", 30*time.Second, "max processing time per task (0 = none)")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 15*time.Second, "max time to wait for graceful shutdown")
+	flag.Parse()
+
 	svc := task.NewService(task.NewMemoryStore(), analyzer.LogAnalyzer{TopN: 3})
-
-	webLog := strings.Join([]string{
-		"2026-10-13 12:00:01 INFO server started",
-		"2026-10-13 12:00:05 WARN disk usage 85%",
-		"2026-10-13 12:01:10 ERROR database timeout",
-		"2026-10-13 12:02:00 ERROR database timeout",
-		"2026-10-13 12:03:30 ERROR cache miss storm",
-		"2026-10-13 12:04:00 DEBUG ping",
-	}, "\n")
-	batchLog := strings.Join([]string{
-		"2026-10-14 02:00:00 INFO batch job started",
-		"2026-10-14 02:45:12 WARN job is slower than usual",
-		"2026-10-14 03:10:00 INFO batch job finished",
-	}, "\n")
-
-	// Invalid input is rejected with a normal error.
-	if _, err := svc.Create("   "); err != nil {
-		fmt.Println("rejected invalid input:", err)
+	p := pool.New(svc, *workers, *queue, pool.WithTaskTimeout(*taskTimeout))
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           api.New(svc, p),
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	for _, input := range []string{webLog, batchLog} {
-		t, err := svc.Create(input)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("created %s (%s)\n", t.ID, t.Status)
+	// stop is canceled by the first SIGINT/SIGTERM.
+	stop, cancelSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancelSignals()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("listening on %s", *addr)
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr: // failed to start (e.g. port in use)
+		_ = p.Shutdown()
+		return err
+	case <-stop.Done():
+		log.Println("shutdown requested")
 	}
 
-	for _, t := range svc.List() {
-		done, err := svc.Process(t.ID)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("\n%s -> %s\n%s", done.ID, done.Status, done.Result)
+	// One deadline covers the whole shutdown.
+	ctx, cancel := context.WithTimeout(context.Background(), *shutdownTimeout)
+	defer cancel()
+
+	// 1. Stop the HTTP server: the listener closes and in-flight requests
+	//    finish. A request racing the pool shutdown below gets 503 (ErrStopped).
+	var errs []error
+	if err := srv.Shutdown(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("http shutdown: %w", err))
 	}
-
-	// Processing a completed task again is an invalid operation.
-	if _, err := svc.Process("task-1"); errors.Is(err, task.ErrInvalidTransition) {
-		fmt.Println("\nrejected invalid operation:", err)
+	// 2. Stop accepting tasks, let the accepted ones finish, join the workers.
+	//    If the deadline expires, running tasks are canceled.
+	if err := p.ShutdownContext(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("pool shutdown: %w", err))
 	}
-
-	// Unknown tasks are reported as errors, not panics.
-	if _, err := svc.Get("task-999"); errors.Is(err, task.ErrNotFound) {
-		fmt.Println("rejected unknown task:", err)
-	}
-
-	return runPoolDemo(svc, webLog, batchLog)
-}
-
-// runPoolDemo shows the Checkpoint 2 path: tasks are submitted to a worker
-// pool and processed concurrently, instead of synchronously by the caller.
-func runPoolDemo(svc *task.Service, logs ...string) error {
-	fmt.Println("\n--- worker pool demo ---")
-
-	p := pool.New(svc, 2 /* workers */, 4 /* queue capacity */)
-
-	ids := make([]string, len(logs))
-	var wg sync.WaitGroup
-	for i, input := range logs {
-		t, err := svc.Create(input)
-		if err != nil {
-			return err
-		}
-		ids[i] = t.ID
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			if err := p.Submit(id); err != nil {
-				fmt.Println("submit failed:", err)
-			}
-		}(t.ID)
-	}
-	wg.Wait() // all Submit calls returned; this does NOT mean processing is done
-
-	if err := p.Shutdown(); err != nil { // waits for every accepted task to finish
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-
-	for _, id := range ids {
-		t, err := svc.Get(id)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("\n%s -> %s\n", t.ID, t.Status)
-		if t.Result != nil {
-			fmt.Print(t.Result)
-		}
-	}
-
-	// Submitting after shutdown is rejected, not a panic.
-	late, err := svc.Create("2026-10-15 00:00:00 INFO late task")
-	if err != nil {
-		return err
-	}
-	if err := p.Submit(late.ID); errors.Is(err, pool.ErrStopped) {
-		fmt.Println("\nrejected submission after shutdown:", err)
-	}
+	log.Println("shutdown complete")
 	return nil
 }

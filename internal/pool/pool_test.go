@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,6 +43,10 @@ func (f *fakeService) Get(id string) (task.Task, error) {
 }
 
 func (f *fakeService) Process(id string) (task.Task, error) {
+	return f.ProcessContext(context.Background(), id)
+}
+
+func (f *fakeService) ProcessContext(ctx context.Context, id string) (task.Task, error) {
 	f.mu.Lock()
 	st, ok := f.tasks[id]
 	if !ok {

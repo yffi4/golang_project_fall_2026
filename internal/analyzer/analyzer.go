@@ -3,6 +3,7 @@
 package analyzer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -102,6 +103,17 @@ type Processor interface {
 	Process(input string) (Result, error)
 }
 
+// ContextProcessor is an optional extension of Processor: a processor that
+// can stop early when ctx is canceled or its deadline passes. The task
+// service uses it when available and falls back to Process otherwise.
+type ContextProcessor interface {
+	Processor
+	ProcessContext(ctx context.Context, input string) (Result, error)
+}
+
+// ctxCheckEvery is how many log entries are aggregated between context checks.
+const ctxCheckEvery = 256
+
 // LogAnalyzer is the Processor for log analysis. It is a small, stateless
 // configuration struct, so it uses value receivers.
 type LogAnalyzer struct {
@@ -110,7 +122,7 @@ type LogAnalyzer struct {
 	TopN int
 }
 
-var _ Processor = LogAnalyzer{}
+var _ ContextProcessor = LogAnalyzer{}
 
 // Validate rejects blank input and input without a single parsable log line.
 func (a LogAnalyzer) Validate(input string) error {
@@ -121,6 +133,15 @@ func (a LogAnalyzer) Validate(input string) error {
 // Process parses the log and calculates level counts, time range,
 // error rate and the most frequent error messages.
 func (a LogAnalyzer) Process(input string) (Result, error) {
+	return a.ProcessContext(context.Background(), input)
+}
+
+// ProcessContext is Process, but it returns ctx.Err() as soon as it notices
+// that ctx is done (checked before parsing and every ctxCheckEvery entries).
+func (a LogAnalyzer) ProcessContext(ctx context.Context, input string) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	entries, malformed, err := parseValid(input)
 	if err != nil {
 		return Result{}, err
@@ -139,7 +160,12 @@ func (a LogAnalyzer) Process(input string) (Result, error) {
 	}
 
 	errorMessages := make(map[string]int)
-	for _, e := range entries {
+	for i, e := range entries {
+		if i%ctxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return Result{}, err
+			}
+		}
 		res.LevelCounts[e.Level]++
 		if e.Time.Before(res.FirstEntry) {
 			res.FirstEntry = e.Time
